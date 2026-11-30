@@ -9,7 +9,7 @@ import * as perf from '../../../../../base/common/performance.js';
 import { toAction, WorkbenchActionExecutedEvent, WorkbenchActionExecutedClassification } from '../../../../../base/common/actions.js';
 import { memoize } from '../../../../../base/common/decorators.js';
 import { IFilesConfiguration, ExplorerFolderContext, FilesExplorerFocusedContext, ExplorerFocusedContext, ExplorerRootContext, ExplorerResourceReadonlyContext, ExplorerResourceCut, ExplorerResourceMoveableToTrash, ExplorerCompressedFocusContext, ExplorerCompressedFirstFocusContext, ExplorerCompressedLastFocusContext, ExplorerResourceAvailableEditorIdsContext, VIEW_ID, ExplorerResourceWritableContext, ViewHasSomeCollapsibleRootItemContext, FoldersViewVisibleContext, ExplorerResourceParentReadOnlyContext, ExplorerFindProviderActive } from '../../common/files.js';
-import { FileCopiedContext, NEW_FILE_COMMAND_ID, NEW_FOLDER_COMMAND_ID, UPLOAD_COMMAND_ID } from '../fileActions.js';
+import { FileCopiedContext, NEW_FILE_COMMAND_ID, NEW_FILE_INLINE_COMMAND_ID, NEW_FOLDER_COMMAND_ID, UPLOAD_COMMAND_ID } from '../fileActions.js';
 import * as DOM from '../../../../../base/browser/dom.js';
 import { IWorkbenchLayoutService } from '../../../../services/layout/browser/layoutService.js';
 import { ExplorerDecorationsProvider } from './explorerDecorationsProvider.js';
@@ -1073,7 +1073,7 @@ registerAction2(class extends Action2 {
 		accessor.get(IContextMenuService).showContextMenu({
 			getAnchor: () => ({ x: bounds?.left ?? 0, y: bounds?.bottom ?? 0 }),
 			getActions: () => [
-				toAction({ id: NEW_FILE_COMMAND_ID, label: nls.localize('wimpsNewFile', "New"), run: () => commandService.executeCommand(NEW_FILE_COMMAND_ID) }),
+				toAction({ id: NEW_FILE_INLINE_COMMAND_ID, label: nls.localize('wimpsNewFile', "New"), run: () => commandService.executeCommand(NEW_FILE_INLINE_COMMAND_ID) }),
 				toAction({ id: 'wimps.examples.focus', label: nls.localize('wimpsExamples', "Examples"), run: () => viewsService.openView('wimps.examples', true) }),
 				toAction({ id: UPLOAD_COMMAND_ID, label: nls.localize('wimpsUpload', "Upload"), run: () => commandService.executeCommand(UPLOAD_COMMAND_ID) }),
 			],

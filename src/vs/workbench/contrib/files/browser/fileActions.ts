@@ -988,6 +988,14 @@ CommandsRegistry.registerCommand({
 	}
 });
 
+export const NEW_FILE_INLINE_COMMAND_ID = 'wimps.explorer.newFileInline';
+CommandsRegistry.registerCommand({
+	id: NEW_FILE_INLINE_COMMAND_ID,
+	handler: async (accessor) => {
+		await openExplorerAndCreate(accessor, false);
+	}
+});
+
 CommandsRegistry.registerCommand({
 	id: NEW_FOLDER_COMMAND_ID,
 	handler: async (accessor) => {

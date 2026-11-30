@@ -4,6 +4,7 @@ import type { JsMips, RegisterName as MipsRegisterName } from '@specy/mips';
 import type { JsRiscV, RegisterName as RiscvRegisterName } from '@specy/risc-v';
 
 let latestSimState: SimStateMessage | undefined;
+let valueRadix: 2 | 10 | 16 = 16;
 let executionLineDecoration: vscode.TextEditorDecorationType | undefined;
 let hasActiveAssemblyFile = false;
 let activeAssemblyFileName = '';
@@ -732,8 +733,10 @@ class NativeAssemblySimulator {
     if (this.architecture === 'x86') {
       (this.instance as X86Emulator).initialize(UNDO_SIZE);
     } else {
-      (this.instance as JsMips | JsRiscV).setUndoSize(UNDO_SIZE);
-      (this.instance as JsMips | JsRiscV).initialize(true);
+      const emulator = this.instance as JsMips | JsRiscV;
+      emulator.setUndoSize(UNDO_SIZE);
+      emulator.initialize(true);
+      emulator.setUndoEnabled(true);
     }
   }
 
@@ -769,7 +772,7 @@ class NativeAssemblySimulator {
   }
 
   private undoInstance() {
-    (this.instance as any).undo();
+    this.instance?.undo();
   }
 
   async runUntilSourceLine(targetLine: number, limit = RUN_LIMIT): Promise<RunResult> {
@@ -801,6 +804,9 @@ class NativeAssemblySimulator {
   stepBack(): RunResult {
     if (!this.assembled || !this.instance) return 'not-assembled';
     if (this.outputSnapshots.length === 0 || this.statsSnapshots.length === 0) return 'no-history';
+    if (this.architecture === 'x86'
+      ? !(this.instance as X86Emulator).canUndo()
+      : !(this.instance as JsMips | JsRiscV).canUndo) return 'no-history';
 
     const output = this.outputSnapshots.pop();
     const stats = this.statsSnapshots.pop();
@@ -814,6 +820,7 @@ class NativeAssemblySimulator {
       this.memoryAccesses = [...stats.memoryAccesses];
       this.memoryAccessStart = 0;
       this.waitingForInput = null;
+      this.stoppedAtBreakpointPc = undefined;
       this.finishedMessageEmitted = false;
       publishSimState(this.toState('running'));
       return 'stopped';
@@ -902,12 +909,16 @@ class NativeAssemblySimulator {
       fileName: this.fileName,
       pc: `0x${pc.toString(16).padStart(8, '0').toUpperCase()}`,
       registers: ARCHITECTURES[this.architecture].registers.map((name, index) => {
-        let value = 0;
-        try { value = this.getRegisterValue(name) >>> 0; } catch {}
+        let value = 0n;
+        try {
+          value = this.architecture === 'x86'
+            ? BigInt.asUintN(64, (this.instance as X86Emulator).getRegisterValue(name as X86RegisterName))
+            : BigInt(this.getRegisterValue(name) >>> 0);
+        } catch {}
         return {
           name,
           number: index,
-          hexValue: `0x${value.toString(16).padStart(8, '0').toUpperCase()}`,
+          hexValue: `0x${value.toString(16).padStart(this.architecture === 'x86' ? 16 : 8, '0').toUpperCase()}`,
           decimalValue: value.toString(10),
         };
       }),
@@ -1650,6 +1661,18 @@ export function activate(context: vscode.ExtensionContext) {
     }),
     vscode.commands.registerCommand('wimps.stepBackCurrentFile', () => {
       return stepBackCurrentFileNative();
+    }),
+    vscode.commands.registerCommand('wimps.selectValueFormat', async () => {
+      const formats = [
+        { label: 'Hexadecimal', radix: 16 },
+        { label: 'Decimal', radix: 10 },
+        { label: 'Binary', radix: 2 },
+      ] as const;
+      const choice = await vscode.window.showQuickPick([...formats], { title: 'Register and Memory Value Format' });
+      if (choice) {
+        valueRadix = choice.radix;
+        for (const view of stateViews) view.refresh();
+      }
     }),
     vscode.commands.registerCommand('wimps.runToCursor', () => {
       return runToCursorNative();
@@ -2790,6 +2813,12 @@ function renderEmptyCard(title: string, detail: string, tags: string[]): string 
   `;
 }
 
+function formatInspectorValue(hex: string): string {
+  if (valueRadix === 16 || !/^0x[0-9a-f]+$/i.test(hex)) return hex;
+  const digits = BigInt(hex).toString(valueRadix);
+  return valueRadix === 2 ? `0b${digits}` : digits;
+}
+
 function renderRegistersView(state: SimStateMessage | undefined): string {
   if (!state) return renderIdleView('Register State', 'Assemble the active file to populate register values.', ['$zero', '$v0', '$a0']);
 
@@ -2797,7 +2826,7 @@ function renderRegistersView(state: SimStateMessage | undefined): string {
     <tr>
       <td>${escapeHtml(register.name)}</td>
       <td>${register.number}</td>
-      <td><code>${escapeHtml(register.hexValue)}</code></td>
+      <td><code>${escapeHtml(formatInspectorValue(register.hexValue))}</code></td>
     </tr>
   `).join('');
 
@@ -2833,7 +2862,7 @@ function renderMemoryView(state: SimStateMessage | undefined): string {
   const rows = (state.memory ?? []).map(word => `
     <tr>
       <td><code>${escapeHtml(word.address)}</code></td>
-      <td><code>${escapeHtml(word.value)}</code></td>
+      <td><code>${escapeHtml(formatInspectorValue(word.value))}</code></td>
     </tr>
   `).join('');
   return renderViewShell('Data Memory', `
