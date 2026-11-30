@@ -88876,6 +88876,7 @@ var NativeAssemblySimulator = class {
   outputSnapshots = [];
   statsSnapshots = [];
   syscallAddresses = /* @__PURE__ */ new Set();
+  legacyRunInstructions = /* @__PURE__ */ new Map();
   get currentUri() {
     return this.uri;
   }
@@ -88996,19 +88997,26 @@ var NativeAssemblySimulator = class {
     this.statsSnapshots = [];
     this.finishedMessageEmitted = false;
     this.syscallAddresses = /* @__PURE__ */ new Set();
+    this.legacyRunInstructions.clear();
   }
   async runFastUntilTerminated(limit) {
     if (!this.instance) return "not-assembled";
     const instance = this.instance;
     this.clearUndoHistory();
     let executed = 0;
-    for (; executed < limit && !instance.terminated; executed++) {
-      if (this.syscallAddresses.has(this.currentProgramCounter()) && !await this.prepareInputAtCurrentSyscall()) {
-        return "waiting";
+    instance.setUndoEnabled(false);
+    try {
+      for (; executed < limit && !instance.terminated; executed++) {
+        const pc = instance.programCounter >>> 0;
+        if (this.syscallAddresses.has(pc) && !await this.prepareInputAtCurrentSyscall()) {
+          return "waiting";
+        }
+        this.trackLegacyRunInstruction(pc);
+        this.stepLegacyInstance(instance);
+        if (executed > 0 && executed % RUN_YIELD_INTERVAL === 0) await yieldToExtensionHost();
       }
-      this.trackCurrentInstruction();
-      this.stepLegacyInstance(instance);
-      if (executed > 0 && executed % RUN_YIELD_INTERVAL === 0) await yieldToExtensionHost();
+    } finally {
+      instance.setUndoEnabled(true);
     }
     const done = instance.terminated;
     if (done) {
@@ -89153,6 +89161,7 @@ ${detail}` : "."}`;
   }
   writeMemoryWord(address, value) {
     if (!this.assembled || !this.instance) return false;
+    this.legacyRunInstructions.clear();
     try {
       const bytes = [
         value & 255,
@@ -89363,6 +89372,30 @@ ${detail}` : "."}`;
     } catch {
     }
   }
+  trackLegacyRunInstruction(pc) {
+    try {
+      let entry = this.legacyRunInstructions.get(pc);
+      if (!entry) {
+        const stmt = this.currentInstruction();
+        const mnemonic = stmt?.assemblyStatement?.trimStart().split(/[\s,\t(]/)[0]?.toLowerCase();
+        if (!stmt || !mnemonic) return;
+        entry = {
+          fetch: { address: stmt.address, line: stmt.sourceLine, op: "instruction" },
+          category: categorizeInstruction(mnemonic),
+          memory: this.decodeLegacyMemoryOperand(stmt.assemblyStatement, mnemonic)
+        };
+        this.legacyRunInstructions.set(pc, entry);
+      }
+      this.stats[entry.category]++;
+      this.totalInstructions++;
+      this.recordMemoryAccess(entry.fetch);
+      if (entry.memory) {
+        const { base, offset, op } = entry.memory;
+        this.recordMemoryAccess({ address: this.getRegisterValue(base) + offset >>> 0, line: entry.fetch.line, op });
+      }
+    } catch {
+    }
+  }
   recordMemoryAccess(access) {
     if (this.memoryAccesses.length < CACHE_ACCESS_HISTORY_LIMIT) {
       this.memoryAccesses.push(access);
@@ -89465,12 +89498,16 @@ ${detail}` : "."}`;
   }
   estimateMemoryAccess(assembly) {
     const mnemonic = assembly.trimStart().split(/[\s,\t(]/)[0]?.toLowerCase();
-    if (!mnemonic || !/^(l|s|fl|fs)[a-z0-9.]*/.test(mnemonic)) return null;
+    const operand = mnemonic && this.decodeLegacyMemoryOperand(assembly, mnemonic);
+    return operand ? { address: this.getRegisterValue(operand.base) + operand.offset >>> 0, op: operand.op } : null;
+  }
+  decodeLegacyMemoryOperand(assembly, mnemonic) {
+    if (!/^(l|s|fl|fs)[a-z0-9.]*/.test(mnemonic)) return null;
     const match = assembly.match(/(-?(?:0x[\da-f]+|0b[01]+|\d+))?\((\$?[a-z][a-z0-9]*|\$[0-9]+|x[0-9]+)\)/i);
     if (!match) return null;
     const offset = parseWordLiteral(match[1] || "0") ?? 0;
-    const base = this.getRegisterValue(resolveRegisterName(match[2], this.architecture));
-    return { address: base + offset >>> 0, op: mnemonic.startsWith("s") || mnemonic.startsWith("fs") ? "write" : "read" };
+    const base = resolveRegisterName(match[2], this.architecture);
+    return { base, offset, op: mnemonic.startsWith("s") || mnemonic.startsWith("fs") ? "write" : "read" };
   }
   x86ReadAddresses(emulator, assembly) {
     const [mnemonic, ...parts] = assembly.toLowerCase().replace(/^lock\s+/, "").split(/\s+/);
