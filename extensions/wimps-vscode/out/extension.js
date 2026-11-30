@@ -88916,10 +88916,11 @@ var NativeAssemblySimulator = class {
   }
   restartCurrentAssembly(options = {}) {
     if (!this.assembled || !this.instance) return false;
-    if (this.architecture === "x86") return false;
+    if (this.architecture !== "mips") return false;
     this.resetRuntimeState();
     this.initializeRuntime();
     this.registerHandlers();
+    this.cacheRuntimeProgramMetadata();
     if (options.publish ?? true) publishSimState(this.toState("assembled"));
     return true;
   }
