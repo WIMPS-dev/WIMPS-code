@@ -32,7 +32,7 @@ let activeAssemblyRefreshTimers: ReturnType<typeof setTimeout>[] = [];
 type RunAction = 'assemble' | 'run';
 type Architecture = 'mips' | 'riscv' | 'x86';
 type InputKind = 'int' | 'float' | 'double' | 'string' | 'char';
-type RunResult = 'stopped' | 'breakpoint' | 'target' | 'terminated' | 'waiting' | 'limit' | 'not-assembled' | 'no-history';
+type RunResult = 'stopped' | 'breakpoint' | 'target' | 'terminated' | 'waiting' | 'limit' | 'not-assembled' | 'no-history' | 'error';
 type PendingInput = {
   kind: InputKind;
   value: string;
@@ -161,6 +161,7 @@ const X86_SUPPRESSED_OUTPUT_PREFIXES: readonly string[] = [
 
 type X86RegisterName = (typeof X86_REGISTER_NAMES)[number];
 type X86Emulator = {
+  readonly stopReason: { kind?: string; details: string; loadFail: boolean } | null;
   compile(source: string): Promise<{ ok: true; report: string } | { ok: false; report: string; errors: { line: number; error: string }[] }>;
   initialize(undoSize: number): void;
   dispose(): void;
@@ -690,7 +691,7 @@ class NativeAssemblySimulator {
         return 'waiting';
       }
       this.trackCurrentInstruction();
-      instance.step();
+      this.stepLegacyInstance(instance);
       if (executed > 0 && executed % RUN_YIELD_INTERVAL === 0) await yieldToExtensionHost();
     }
 
@@ -758,6 +759,8 @@ class NativeAssemblySimulator {
       const instruction = emulator.getNextInstruction();
       const reads = instruction ? this.x86ReadAddresses(emulator, x86InstructionText(instruction.code)) : [];
       const result = await emulator.step();
+      const stop = emulator.stopReason;
+      if (stop?.loadFail || stop?.kind === 'signal') throw new Error(stop.details);
       const trace = emulator.runtime.getLastStepInfo();
       if (trace.valid && instruction?.address === trace.pcBefore) {
         const line = instruction.lineNumber >= 0 ? instruction.lineNumber + 1 : null;
@@ -767,8 +770,34 @@ class NativeAssemblySimulator {
       return result.terminated;
     }
 
-    (this.instance as JsMips | JsRiscV).step();
-    return Boolean((this.instance as JsMips | JsRiscV).terminated);
+    return this.stepLegacyInstance(this.instance as JsMips | JsRiscV);
+  }
+
+  private stepLegacyInstance(instance: JsMips | JsRiscV): boolean {
+    // The RARS JavaScript stdin bridge always reports EOF for fd 0.
+    const readingStdin = this.architecture === 'riscv' && this.pendingInputs.length > 0
+      && this.getRegisterValue('a7') === 63 && this.getRegisterValue('a0') === 0;
+    const address = readingStdin ? this.getRegisterValue('a1') : 0;
+    const length = readingStdin ? this.getRegisterValue('a2') : 0;
+    const bytes = readingStdin
+      ? Array.from(new TextEncoder().encode(`${this.takeInput('')}\n`).subarray(0, length))
+      : [];
+    instance.step();
+    if (readingStdin) {
+      const riscv = instance as JsRiscV;
+      if (bytes.length) riscv.setMemoryBytes(address, bytes);
+      riscv.setRegisterValue('a0', 0, bytes.length);
+    }
+    return Boolean(instance.terminated);
+  }
+
+  reportFailure(phase: 'Assembly' | 'Runtime', error: unknown) {
+    const detail = (error instanceof Error ? error.message : String(error ?? '')).trim();
+    const message = `${phase} error in ${this.fileName}${detail ? `:\n${detail}` : '.'}`;
+    this.output += `${this.output && !this.output.endsWith('\n') ? '\n' : ''}${message}\n`;
+    publishSimState(this.toState('error'));
+    outputChannel.show(true);
+    void vscode.window.showErrorMessage(message);
   }
 
   private undoInstance() {
@@ -974,6 +1003,7 @@ class NativeAssemblySimulator {
       const service = this.architecture === 'riscv'
         ? this.getRegisterValue('a7')
         : this.getRegisterValue('$v0');
+      if (this.architecture === 'riscv' && service === 63 && this.getRegisterValue('a0') !== 0) return null;
       return readSyscallKind(this.architecture, service);
     } catch {
       return null;
@@ -984,6 +1014,7 @@ class NativeAssemblySimulator {
     const service = this.architecture === 'riscv'
       ? this.getRegisterValue('a7')
       : this.getRegisterValue('$v0');
+    if (this.architecture === 'riscv' && service === 63 && this.getRegisterValue('a0') !== 0) return Promise.resolve(true);
     const kind = readSyscallKind(this.architecture, service);
     return this.prepareInputKind(kind);
   }
@@ -1460,8 +1491,14 @@ class NativeAssemblySimulator {
     instance.registerHandler('printChar', (value: any) => { this.output += String(value); });
     instance.registerHandler('log', (value: any) => { this.output += String(value); });
     instance.registerHandler('logLine', (value: any) => { this.output += `${String(value)}\n`; });
-    instance.registerHandler('stdOut', (bytes: number[]) => { this.output += bytes.map(byte => String.fromCharCode(byte)).join(''); });
+    const appendBytes = (buffer: number[] | [{ data: Int8Array }]) => {
+      const bytes = typeof buffer[0] === 'object' ? buffer[0].data : buffer as number[];
+      this.output += Array.from(bytes, byte => String.fromCharCode(byte & 0xff)).join('');
+    };
+    instance.registerHandler('stdOut', appendBytes);
+    instance.registerHandler('stdErr', appendBytes);
     instance.registerHandler('stdIn', (buffer: number[], length: number) => {
+      if (this.architecture === 'riscv') return;
       const inputBytes = Array.from(`${this.takeInput('')}\n`, char => char.charCodeAt(0) & 0xff);
       const count = Math.max(0, Math.min(length, buffer.length, inputBytes.length));
       for (let index = 0; index < count; index++) buffer[index] = inputBytes[index];
@@ -1480,6 +1517,15 @@ class NativeAssemblySimulator {
 }
 
 const nativeSimulator = new NativeAssemblySimulator();
+
+async function executeRuntime(action: () => Promise<RunResult>): Promise<RunResult> {
+  try {
+    return await action();
+  } catch (error) {
+    nativeSimulator.reportFailure('Runtime', error);
+    return 'error';
+  }
+}
 
 function publishSimState(state: SimStateMessage) {
   latestSimState = state;
@@ -1773,7 +1819,7 @@ async function revealWimpsTools() {
 
 async function continueCurrentFileNative() {
   if (!await ensureCurrentFileAssembled()) return;
-  const result = await nativeSimulator.runUntilBreak(activeSourceBreakpointLines());
+  const result = await executeRuntime(() => nativeSimulator.runUntilBreak(activeSourceBreakpointLines()));
   await revealWimpsTools();
   outputChannel.show(true);
   if (result === 'not-assembled') await vscode.window.showWarningMessage('Assemble the file before continuing.');
@@ -1781,7 +1827,7 @@ async function continueCurrentFileNative() {
 
 async function stepCurrentFileNative() {
   if (!await ensureCurrentFileAssembled()) return;
-  const result = await nativeSimulator.step();
+  const result = await executeRuntime(() => nativeSimulator.step());
   await revealWimpsTools();
   if (result === 'not-assembled') await vscode.window.showWarningMessage('Assemble the file before stepping.');
 }
@@ -1803,7 +1849,7 @@ async function runToCursorNative() {
 
   if (!await ensureCurrentFileAssembled()) return;
   const targetLine = editor.selection.active.line + 1;
-  const result = await nativeSimulator.runUntilSourceLine(targetLine);
+  const result = await executeRuntime(() => nativeSimulator.runUntilSourceLine(targetLine));
   await revealWimpsTools();
   outputChannel.show(true);
 
@@ -1962,9 +2008,15 @@ async function loadDocumentNative(document: vscode.TextDocument, action: RunActi
   diagnostics.delete(document.uri);
 
   const architecture = getDocumentArchitecture(document);
-  const result = action === 'run' && nativeSimulator.isCurrentDocument(document, architecture)
-    ? (nativeSimulator.restartCurrentAssembly({ publish: false }) ? { ok: true as const } : await nativeSimulator.assemble(document, architecture, { publish: false }))
-    : await nativeSimulator.assemble(document, architecture, { publish: action !== 'run' });
+  let result: Awaited<ReturnType<NativeAssemblySimulator['assemble']>>;
+  try {
+    result = action === 'run' && nativeSimulator.isCurrentDocument(document, architecture)
+      ? (nativeSimulator.restartCurrentAssembly({ publish: false }) ? { ok: true } : await nativeSimulator.assemble(document, architecture, { publish: false }))
+      : await nativeSimulator.assemble(document, architecture, { publish: action !== 'run' });
+  } catch (error) {
+    nativeSimulator.reportFailure('Assembly', error);
+    return false;
+  }
   if (!result.ok) {
     diagnostics.set(document.uri, result.errors.map((error: any) => {
       const line = Math.max(0, Number(error.lineNumber ?? 1) - 1);
@@ -1975,14 +2027,14 @@ async function loadDocumentNative(document: vscode.TextDocument, action: RunActi
         vscode.DiagnosticSeverity.Error,
       );
     }));
-    await vscode.window.showErrorMessage(result.report?.trim() || 'WIMPS assembly failed.');
+    nativeSimulator.reportFailure('Assembly', result.report || result.errors.map(error => error.message).filter(Boolean).join('\n'));
     return false;
   }
 
   if (action === 'run') {
     outputChannel.clear();
     lastOutputText = '';
-    await nativeSimulator.runUntilBreak(activeSourceBreakpointLines());
+    if (await executeRuntime(() => nativeSimulator.runUntilBreak(activeSourceBreakpointLines())) === 'error') return false;
     await revealWimpsTools();
     outputChannel.show(true);
   } else {
@@ -2398,14 +2450,14 @@ class WimpsDebugAdapter implements vscode.DebugAdapter {
 
   private async continueNative() {
     const uri = nativeSimulator.currentUri?.toString();
-    const result = await nativeSimulator.runUntilBreak((uri && this.breakpointLines.get(uri)) || new Set<number>());
-    if (result === 'terminated') this.sendEvent('terminated');
+    const result = await executeRuntime(() => nativeSimulator.runUntilBreak((uri && this.breakpointLines.get(uri)) || new Set<number>()));
+    if (result === 'terminated' || result === 'error') this.sendEvent('terminated');
     else this.sendEvent('stopped', { reason: result === 'breakpoint' ? 'breakpoint' : 'step', threadId: 1 });
   }
 
   private async stepNative() {
-    const result = await nativeSimulator.step();
-    if (result === 'terminated') this.sendEvent('terminated');
+    const result = await executeRuntime(() => nativeSimulator.step());
+    if (result === 'terminated' || result === 'error') this.sendEvent('terminated');
     else this.sendEvent('stopped', { reason: result === 'waiting' ? 'pause' : 'step', threadId: 1 });
   }
 
