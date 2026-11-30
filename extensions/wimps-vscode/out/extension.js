@@ -88295,6 +88295,7 @@ var examples = [
 
 // src/extension.ts
 var latestSimState;
+var valueRadix = 16;
 var executionLineDecoration;
 var hasActiveAssemblyFile = false;
 var activeAssemblyFileName = "";
@@ -89043,8 +89044,10 @@ var NativeAssemblySimulator = class {
     if (this.architecture === "x86") {
       this.instance.initialize(UNDO_SIZE);
     } else {
-      this.instance.setUndoSize(UNDO_SIZE);
-      this.instance.initialize(true);
+      const emulator = this.instance;
+      emulator.setUndoSize(UNDO_SIZE);
+      emulator.initialize(true);
+      emulator.setUndoEnabled(true);
     }
   }
   isTerminated() {
@@ -89071,7 +89074,7 @@ var NativeAssemblySimulator = class {
     return Boolean(this.instance.terminated);
   }
   undoInstance() {
-    this.instance.undo();
+    this.instance?.undo();
   }
   async runUntilSourceLine(targetLine, limit = RUN_LIMIT) {
     if (!this.assembled || !this.instance) return "not-assembled";
@@ -89100,6 +89103,7 @@ var NativeAssemblySimulator = class {
   stepBack() {
     if (!this.assembled || !this.instance) return "not-assembled";
     if (this.outputSnapshots.length === 0 || this.statsSnapshots.length === 0) return "no-history";
+    if (this.architecture === "x86" ? !this.instance.canUndo() : !this.instance.canUndo) return "no-history";
     const output = this.outputSnapshots.pop();
     const stats = this.statsSnapshots.pop();
     if (output === void 0 || stats === void 0) return "no-history";
@@ -89111,6 +89115,7 @@ var NativeAssemblySimulator = class {
       this.memoryAccesses = [...stats.memoryAccesses];
       this.memoryAccessStart = 0;
       this.waitingForInput = null;
+      this.stoppedAtBreakpointPc = void 0;
       this.finishedMessageEmitted = false;
       publishSimState(this.toState("running"));
       return "stopped";
@@ -89190,15 +89195,15 @@ var NativeAssemblySimulator = class {
       fileName: this.fileName,
       pc: `0x${pc.toString(16).padStart(8, "0").toUpperCase()}`,
       registers: ARCHITECTURES[this.architecture].registers.map((name, index) => {
-        let value = 0;
+        let value = 0n;
         try {
-          value = this.getRegisterValue(name) >>> 0;
+          value = this.architecture === "x86" ? BigInt.asUintN(64, this.instance.getRegisterValue(name)) : BigInt(this.getRegisterValue(name) >>> 0);
         } catch {
         }
         return {
           name,
           number: index,
-          hexValue: `0x${value.toString(16).padStart(8, "0").toUpperCase()}`,
+          hexValue: `0x${value.toString(16).padStart(this.architecture === "x86" ? 16 : 8, "0").toUpperCase()}`,
           decimalValue: value.toString(10)
         };
       }),
@@ -89880,6 +89885,18 @@ function activate(context) {
     }),
     vscode.commands.registerCommand("wimps.stepBackCurrentFile", () => {
       return stepBackCurrentFileNative();
+    }),
+    vscode.commands.registerCommand("wimps.selectValueFormat", async () => {
+      const formats = [
+        { label: "Hexadecimal", radix: 16 },
+        { label: "Decimal", radix: 10 },
+        { label: "Binary", radix: 2 }
+      ];
+      const choice = await vscode.window.showQuickPick([...formats], { title: "Register and Memory Value Format" });
+      if (choice) {
+        valueRadix = choice.radix;
+        for (const view of stateViews) view.refresh();
+      }
     }),
     vscode.commands.registerCommand("wimps.runToCursor", () => {
       return runToCursorNative();
@@ -90671,13 +90688,18 @@ function renderEmptyCard(title, detail, tags) {
     </div>
   `;
 }
+function formatInspectorValue(hex) {
+  if (valueRadix === 16 || !/^0x[0-9a-f]+$/i.test(hex)) return hex;
+  const digits = BigInt(hex).toString(valueRadix);
+  return valueRadix === 2 ? `0b${digits}` : digits;
+}
 function renderRegistersView(state) {
   if (!state) return renderIdleView("Register State", "Assemble the active file to populate register values.", ["$zero", "$v0", "$a0"]);
   const rows = state.registers.map((register) => `
     <tr>
       <td>${escapeHtml(register.name)}</td>
       <td>${register.number}</td>
-      <td><code>${escapeHtml(register.hexValue)}</code></td>
+      <td><code>${escapeHtml(formatInspectorValue(register.hexValue))}</code></td>
     </tr>
   `).join("");
   return renderViewShell("Register State", `
@@ -90701,7 +90723,7 @@ function renderMemoryView(state) {
   const rows = (state.memory ?? []).map((word) => `
     <tr>
       <td><code>${escapeHtml(word.address)}</code></td>
-      <td><code>${escapeHtml(word.value)}</code></td>
+      <td><code>${escapeHtml(formatInspectorValue(word.value))}</code></td>
     </tr>
   `).join("");
   return renderViewShell("Data Memory", `

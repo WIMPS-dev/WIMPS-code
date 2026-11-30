@@ -49,6 +49,12 @@
   "contributes": {
     "commands": [
       {
+        "command": "wimps.selectValueFormat",
+        "title": "Change Value Format",
+        "category": "WIMPS",
+        "icon": "$(symbol-number)"
+      },
+      {
         "command": "wimps.assembleCurrentFile",
         "title": "Assemble Current File with WIMPS",
         "category": "WIMPS",
@@ -447,6 +453,11 @@
         }
       ],
       "view/title": [
+        {
+          "command": "wimps.selectValueFormat",
+          "when": "wimps.hasAssemblyFile && (view == wimps.registers || view == wimps.memory)",
+          "group": "navigation"
+        },
         {
           "command": "wimps.copyMemoryDump",
           "when": "view == wimps.memory && wimps.hasAssemblyFile",
